@@ -2,7 +2,7 @@ Date,Voucher No,Account,Debit,Credit,Narration
 2026-06-01,JV-101,Office rent,28000,,June rent
 2026-06-01,JV-101,Bank,,28000,June rent
 2026-06-04,JV-102,Marketing,12000,,Launch posters
-2026-06-04,JV-102,Input GST,2160,,Launch posters
+2026-06-04,JV-102,Input GST,2610,,Launch posters
 2026-06-04,JV-102,Bank,,14160,Launch posters
 2026-06-30,JV-103,Depreciation,3000,,Equipment
-2026-06-30,JV-103,Accumulated depreciation,,3000,Equipment
+2026-06-31,JV-103,Accumulated depreciation,,3000,Equipment
