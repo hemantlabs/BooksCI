@@ -1,0 +1,36 @@
+name: BooksCI
+description: Check accounting CSV files and mark the exact line that is wrong. Journals, invoice lists and bank statements.
+author: Hemant Raut
+branding:
+  icon: check-square
+  color: green
+inputs:
+  files:
+    description: Files to check, one pattern per line. Start a pattern with ! to leave files out.
+    default: '**/*.csv'
+  from:
+    description: First day of the period, as 2026-04-01. Optional.
+    default: ''
+  to:
+    description: Last day of the period, as 2027-03-31. Optional.
+    default: ''
+  date-order:
+    description: day-first or month-first, for dates such as 03/04/2026.
+    default: day-first
+  round-off:
+    description: Largest rounding difference to accept on an invoice, in rupees or your own currency.
+    default: '1'
+  ignore:
+    description: Rules to switch off, separated by commas.
+    default: ''
+  fail:
+    description: Set to false to mark problems without failing the check.
+    default: 'true'
+outputs:
+  errors:
+    description: Number of errors found.
+  warnings:
+    description: Number of warnings found.
+runs:
+  using: node24
+  main: main.cjs
