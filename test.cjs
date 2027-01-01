@@ -23,10 +23,46 @@ test('each mistake is reported on its own line by the right rule', () => {
   assert.deepEqual(hits(cases.at(-1)[0]), [[4,'running-balance']]);
   for (const [csv, line, rule] of cases) assert.ok(hits(csv).some(h => h[0] === line && h[1] === rule), `${rule} on line ${line}: ${JSON.stringify(hits(csv))}`);
   assert.match(check(cases[2][0]).findings[0].message, /divides by 9/);
-  assert.deepEqual(new Set([...cases.map(c => c[2]), 'gstin', 'outside-period', 'empty-line-amount']), new Set(Object.keys(RULES)));
+  assert.deepEqual(new Set([...cases.map(c => c[2]), 'gstin', 'outside-period', 'empty-line-amount', 'total-row']), new Set(Object.keys(RULES)));
   assert.deepEqual(hits(p, {from:'2026-06-03', to:'2026-06-15'}), [[2,'outside-period'],[5,'outside-period']]);
   assert.deepEqual(hits('Voucher,Account,Debit,Credit\n1,Bank,,\n'), [[2,'empty-line-amount']]);
   assert.deepEqual(hits(cases[4][0], {ignore:['duplicate-invoice']}), []);
+});
+// Shapes that banks and accounting software really export. Each one is clean, and one changed figure in it must still be found.
+const FORMATS = {
+  'bank lines above the header and a summary below':['bank statement', 'Example Bank\nAccount holder,Juniper Tea\n\nDate,Narration,Chq./Ref.No.,Value Dt,Withdrawal Amt.,Deposit Amt.,Closing Balance\n01/06/26,Rent,1,01/06/26,100.00,,900.00\n02/06/26,Sale,2,02/06/26,,50.00,950.00\n\nSTATEMENT SUMMARY\nOpening Balance,Debits,Credits,Closing Bal\n1000,100,50,950\n', '50.00,950.00', '50.00,960.00', 6, 'running-balance'],
+  'a tab file with commas in the amounts':['bank statement', 'Statement of account, June, 2026, INR\nDate\tDebit\tCredit\tBalance\n01/06/2026\t\t1,00,000.00\t1,00,000.00\n02/06/2026\t25,000.00\t\t75,000.00\n*** End of statement ***\n', '75,000.00', '76,000.00', 4, 'running-balance'],
+  'the currency in the column name':['bank statement', 'Transaction Date,Remarks,Withdrawal Amount (INR ),Deposit Amount (INR ),Balance (INR )\n01/06/2026,a,100.00,,900.00\n02/06/2026,b,10.00,,890.00\n', '890.00', '980.00', 3, 'running-balance'],
+  'Cr and Dr after the balance':['bank statement', 'Date,Debit,Credit,Balance\n01/06/2026,100.00,,900.00 Cr\n02/06/2026,1000.00,,100.00 Dr\n03/06/2026,,40.00,60.00Dr\n', '100.00 Dr', '100.00 Cr', 3, 'running-balance'],
+  'your own ledger of a bank account':['bank statement', 'Date,Debit,Credit,Balance\n01/06/2026,,,500\n02/06/2026,100,,600\n03/06/2026,,50,550\n04/06/2026,25,,575\n05/06/2026,5,,580\n', ',550', ',505', 4, 'running-balance'],
+  'a minus sign after the amount':['journal', 'Posting Date,Journal No,Account,Debit,Credit\n01/06/2026,1,A,100.00-,\n01/06/2026,1,B,,100.00-\n', 'B,,100.00-', 'B,,100.00', 3, 'unbalanced-entry'],
+  'empty rows left by a spreadsheet':['bank statement', 'Date,Debit,Credit,Balance\n01/06/2026,--,5,5\n,,,\n02/06/2026,,5,10\n,,,\n,,,\n', '5,10', '5,11', 4, 'running-balance'],
+  'a total row under an invoice list':['invoice list', 'Invoice No,Date,Vendor,Taxable,GST,Total\nA1,01/06/2026,X,100,18,118\nA2,01/06/2026,X,200,36,236\nGrand Total,,,300,54,354\n', '300,54', '390,54', 4, 'total-row'],
+  'subtotals and a total in a journal':['journal', 'Voucher,Account,Debit,Credit\n1,A,5,\n1,B,,5\nTotal,,5,5\n2,A,7,\n2,B,,7\nSub-total,,7,7\nTotal,,12,12\n', ',12,12', ',12,21', 8, 'total-row'],
+  'the voucher number on its first line only':['journal', 'Date,Voucher No,Account,Debit,Credit\n01/06/2026,1,A,5,\n,,B,,5\n02/06/2026,2,A,7,\n,,B,,7\n', 'B,,7', 'B,,9', 5, 'unbalanced-entry'],
+  'cess and freight in their own columns':['invoice list', 'Invoice No,Vendor,Taxable,CGST,SGST,Cess,Freight,Discount,Total\nA1,X,1000,140,140,120,50,,1450\nA2,X,1000,140,140,120,50,100,1400\n', '50,,1450', '50,,1540', 2, 'invoice-total'],
+  'a percentage saved as a fraction':['invoice list', 'Invoice No,Vendor,Taxable,GST Rate,GST,Total\nA1,X,1000,0.18,180,1180\nA2,X,2000,0.05,100,2100\n', '0.05', '0.12', 3, 'tax-amount'],
+  'numbers that only look alike without their separators':['invoice list', 'Invoice No,Vendor,Taxable,GST,Total\nINV-1/23,X,1000,180,1180\nINV-12/3,X,1000,180,1180\n', 'INV-12/3', 'inv/01-23', 3, 'duplicate-invoice'],
+  'a time next to the date':['bank statement', 'Date,Debit,Credit,Balance\n01/06/2026 10:32,,5,5\n2026-06-02T11:00:00+05:30,,5,10\n"Jun 3, 2026 4:05 PM",,5,15\n', '"Jun 3, ', '"Jun 31, ', 4, 'bad-date'],
+  'one invoice in two rows, one for each rate':['invoice list', 'Invoice No,Vendor,Taxable,GST Rate,GST,Total\nA1,X,1000,5,50,1050\nA1,X,1000,18,180,1180\n', 'A1,X,1000,18,180,1180', 'A1,X,1000,5,50,1050', 3, 'duplicate-invoice'],
+  'two rates that each repeat the invoice value':['invoice list', 'Invoice No,Vendor,Taxable,GST Rate,GST,Invoice Value\nA1,X,1000,5,50,2230\nA1,X,1000,18,180,2230\nTotal,,2000,,230,2230\n', '5,50,2230', '5,50,2320', 2, 'invoice-total']
+};
+for (const [name, [kind, csv, from, to, line, rule]] of Object.entries(FORMATS)) test(`format: ${name}`, () => {
+  const clean = check(csv); assert.equal(clean.kind, kind); assert.deepEqual(clean.findings, []); assert.deepEqual(hits(csv.replace(/\n/g, '\r\n')), []);
+  const found = hits(swap(csv, from, to)); assert.ok(found.some(f => f[0] === line && f[1] === rule), JSON.stringify(found));
+});
+test('TCS and round-off columns count towards the invoice total', () => {
+  const csv = 'Bill No,Supplier,Taxable Amt,IGST,TCS,Round Off,Total\nB1,X,100000.40,18000.07,118.00,-50.47,118068.00\n';
+  assert.deepEqual(hits(csv), []); assert.deepEqual(hits(swap(csv, '118068.00', '118186.00')), [[2,'invoice-total']]);
+});
+test('a very long cell cannot stall the check', () => {
+  const t = Date.now(), long = ['1 ', 'T ', '1,', '(', '0', 'Total '].map(x => x.repeat(300000)); for (const x of long) assert.ok(check(`Date,Debit,Credit,Balance\n"${x}","${x}",,"${x}"\n`).findings.length); assert.ok(Date.now() - t < 5000);
+});
+test('a leftover amount or a cut-off row at the end is not mistaken for a note', () => {
+  const b = 'Date,Debit,Credit,Balance\n01/06/2026,,5,5\n';
+  for (const end of ['5.00\n', '02/06/2026\n', ',,5,10\n', '\n,5,,10\n']) assert.ok(hits(b + end).length, JSON.stringify(end));
+  assert.deepEqual(hits('Voucher,Account,Debit,Credit\n1,Total,5,\n1,Bank,,5\n'), []);
+  assert.ok(hits('Date,Debit,Credit,Balance\n01/06/2026,5 Cr,,5\n').some(h => h[1] === 'not-a-number'));
 });
 test('GSTIN check characters agree with published examples', () => {
   for (const g of ['06AAGCH6000C1Z9','27AAPFU0939F1ZV']) assert.equal(gstinProblem(g), null);
