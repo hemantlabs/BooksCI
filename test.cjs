@@ -23,7 +23,7 @@ test('each mistake is reported on its own line by the right rule', () => {
   assert.deepEqual(hits(cases.at(-1)[0]), [[4,'running-balance']]);
   for (const [csv, line, rule] of cases) assert.ok(hits(csv).some(h => h[0] === line && h[1] === rule), `${rule} on line ${line}: ${JSON.stringify(hits(csv))}`);
   assert.match(check(cases[2][0]).findings[0].message, /divides by 9/);
-  assert.deepEqual(new Set([...cases.map(c => c[2]), 'gstin', 'outside-period', 'empty-line-amount', 'total-row']), new Set(Object.keys(RULES)));
+  assert.deepEqual(new Set([...cases.map(c => c[2]), 'gstin', 'outside-period', 'empty-line-amount', 'total-row', 'no-direction']), new Set(Object.keys(RULES)));
   assert.deepEqual(hits(p, {from:'2026-06-03', to:'2026-06-15'}), [[2,'outside-period'],[5,'outside-period']]);
   assert.deepEqual(hits('Voucher,Account,Debit,Credit\n1,Bank,,\n'), [[2,'empty-line-amount']]);
   assert.deepEqual(hits(cases[4][0], {ignore:['duplicate-invoice']}), []);
@@ -45,7 +45,15 @@ const FORMATS = {
   'numbers that only look alike without their separators':['invoice list', 'Invoice No,Vendor,Taxable,GST,Total\nINV-1/23,X,1000,180,1180\nINV-12/3,X,1000,180,1180\n', 'INV-12/3', 'inv/01-23', 3, 'duplicate-invoice'],
   'a time next to the date':['bank statement', 'Date,Debit,Credit,Balance\n01/06/2026 10:32,,5,5\n2026-06-02T11:00:00+05:30,,5,10\n"Jun 3, 2026 4:05 PM",,5,15\n', '"Jun 3, ', '"Jun 31, ', 4, 'bad-date'],
   'one invoice in two rows, one for each rate':['invoice list', 'Invoice No,Vendor,Taxable,GST Rate,GST,Total\nA1,X,1000,5,50,1050\nA1,X,1000,18,180,1180\n', 'A1,X,1000,18,180,1180', 'A1,X,1000,5,50,1050', 3, 'duplicate-invoice'],
-  'two rates that each repeat the invoice value':['invoice list', 'Invoice No,Vendor,Taxable,GST Rate,GST,Invoice Value\nA1,X,1000,5,50,2230\nA1,X,1000,18,180,2230\nTotal,,2000,,230,2230\n', '5,50,2230', '5,50,2320', 2, 'invoice-total']
+  'two rates that each repeat the invoice value':['invoice list', 'Invoice No,Vendor,Taxable,GST Rate,GST,Invoice Value\nA1,X,1000,5,50,2230\nA1,X,1000,18,180,2230\nTotal,,2000,,230,2230\n', '5,50,2230', '5,50,2320', 2, 'invoice-total'],
+  'one amount column with Dr or Cr beside it':['bank statement', 'Date,Narration,Amount,Dr/Cr,Balance\n01/06/2026,Rent,100.00,Dr,900.00\n02/06/2026,Sale,50.00,Cr,950.00\n03/06/2026,Tea,20.00,Dr,930.00\n', '50.00,Cr', '50.00,Dr', 3, 'running-balance'],
+  'a Dr/Cr column for the amount and another for the balance':['bank statement', 'Date,Amount,Dr / Cr,Balance,Dr / Cr\n01/06/2026,"1,000.00",DR,"9,000.00",CR\n02/06/2026,"10,000.00",DR,"1,000.00",DR\n03/06/2026,700.00,CR,300.00,DR\n', '300.00,DR', '300.00,CR', 4, 'running-balance'],
+  'an overdrawn balance marked in its own column':['bank statement', 'Date,Debit,Credit,Balance,Dr/Cr\n01/06/2026,100.00,,900.00,Cr\n02/06/2026,1000.00,,100.00,Dr\n03/06/2026,,40.00,60.00,Dr\n04/06/2026,,100.00,40.00,Cr\n', ',60.00,Dr', ',66.00,Dr', 4, 'running-balance'],
+  'the words debit and credit in a type column':['bank statement', 'Date,Transaction Type,Amount,Balance\n2026-06-01,DEBIT,100.00,900.00\n2026-06-02,CREDIT,50.00,950.00\n2026-06-03,DEBIT,20.00,930.00\n', '930.00', '390.00', 4, 'running-balance'],
+  'a minus sign for money going out':['bank statement', 'Date,Description,Amount,Balance\n2026-06-01,Rent,-100.00,900.00\n2026-06-02,Sale,50.00,950.00\n2026-06-03,Tea,-20.00,930.00\n', '-20.00', '-25.00', 4, 'running-balance'],
+  'a minus sign and a Dr/Cr column together':['bank statement', 'Date,Amount,D/C,Balance\n2026-06-01,-100.00,D,900.00\n2026-06-02,50.00,C,950.00\n2026-06-03,-20.00,D,930.00\n', '50.00,C', '55.00,C', 3, 'running-balance'],
+  'Dr and Cr written after a single amount':['bank statement', 'Date,Particulars,Amount,Balance\n01/06/2026,Rent,100.00 Dr,900.00 Cr\n02/06/2026,Sale,50.00 Cr,950.00 Cr\n03/06/2026,Tea,20.00 Dr,930.00 Cr\n', '50.00 Cr,950', '5.00 Cr,950', 3, 'running-balance'],
+  'a journal with one amount column':['journal', 'Date,Voucher No,Ledger,Amount,Dr/Cr\n01/06/2026,1,Rent,100.00,Dr\n01/06/2026,1,Bank,100.00,Cr\n02/06/2026,2,Stock,80.00,Dr\n02/06/2026,2,Input GST,14.40,Dr\n02/06/2026,2,Supplier,94.40,Cr\n', '94.40', '49.40', 6, 'unbalanced-entry']
 };
 for (const [name, [kind, csv, from, to, line, rule]] of Object.entries(FORMATS)) test(`format: ${name}`, () => {
   const clean = check(csv); assert.equal(clean.kind, kind); assert.deepEqual(clean.findings, []); assert.deepEqual(hits(csv.replace(/\n/g, '\r\n')), []);
@@ -86,6 +94,19 @@ test('newest-first statements are read correctly and a real gap is still found',
   assert.deepEqual(hits(flip), []);
   const more = [h, '05-Jun-2026,x,,1.00,,95.00', '04-Jun-2026,x,,1.00,,97.00', '03-Jun-2026,x,,1.00,,98.00', '02-Jun-2026,x,,1.00,,99.00', '01-Jun-2026,x,,,,100.00'].join('\n');
   assert.deepEqual(hits(more), [[2,'running-balance']]);
+});
+test('an amount without a side is reported once and breaks nothing after it', () => {
+  const s = side => `Date,Amount,Dr/Cr,Balance\n01/06/2026,100,Dr,900\n02/06/2026,50,${side},950\n03/06/2026,20,Dr,930\n04/06/2026,30,Dr,900\n`;
+  assert.deepEqual(hits(s('')), [[3,'no-direction']]); assert.deepEqual(hits(s('Xr')), [[3,'no-direction']]); assert.deepEqual(hits(s('Cr')), []);
+  assert.deepEqual(hits('Voucher,Account,Amount,Dr/Cr\n1,A,5,Dr\n1,B,5,\n2,A,7,Dr\n2,B,7,Cr\n'), [[3,'no-direction']]);
+  // A type column may also say FEE. That is not a mistake in the file.
+  assert.deepEqual(hits('Date,Type,Amount,Balance\n01/06/2026,DEBIT,100,900\n02/06/2026,CREDIT,50,950\n03/06/2026,FEE,20,930\n04/06/2026,DEBIT,30,900\n'), []);
+});
+test('a list with an amount and a balance is not mistaken for a statement', () => {
+  for (const s of [
+    'Date,Ref,Amount,Balance\n2026-06-01,1,500,200\n2026-06-02,2,-50,-50\n2026-06-03,3,700,700\n2026-06-04,4,90,10\n', 'Invoice No,Date,Customer,Amount,Balance\n1,2026-06-01,A,500,200\n2,2026-06-02,B,-50,-50\n',
+    'Date,Amount,Balance\n2026-06-01,100,900\n2026-07-01,100,800\n2026-08-01,90,710\n', 'Date,Description,Amount,Transaction Type,Category,Account Name\n01/06/2026,a,10.00,debit,Food,Card\n02/06/2026,b,10.50,credit,Food,Card\n'
+  ]) assert.equal(check(s).kind, 'other');
 });
 test('files that are not accounting files are left alone', () => {
   for (const s of ['', 'name,city\nA,B\n', 'Account,Debit,Credit,Balance\nBank,5,,5\n', 'x']) assert.deepEqual(check(s).findings, []);

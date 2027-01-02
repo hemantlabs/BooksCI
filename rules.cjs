@@ -7,13 +7,17 @@ const HEADERS = {
   cgst:['cgst'], sgst:['sgst','utgst'], igst:['igst'], total:['total','invoice total','total amount','gross amount','invoice value','invoice amount','grand total'], gstin:['gstin','gst no','gst number','vendor gstin','party gstin','supplier gstin'],
   cess:['cess','gst cess','cess amount','compensation cess'], charges:['freight','freight charges','shipping','shipping charges','other charges'], tcs:['tcs','tcs amount'], rounding:['round off','roundoff','rounding','rounding off'], discount:['discount','discount amount'],
   withdrawal:['withdrawal','withdrawals','withdrawal amt','withdrawal amount','paid out','money out','debit','dr','debit amount','debit amt'], deposit:['deposit','deposits','deposit amt','deposit amount','paid in','money in','credit','cr','credit amount','credit amt'], balance:['balance','bal','closing balance','running balance','balance amount'],
-  date:['date','posting date','invoice date','bill date','entry date','txn date','tran date','transaction date','value date'], ref:['reference','ref','ref no','reference no','utr','transaction id','cheque no','cheque number','chq ref no','ref no cheque no']
+  date:['date','posting date','invoice date','bill date','entry date','txn date','tran date','transaction date','value date'], ref:['reference','ref','ref no','reference no','utr','transaction id','cheque no','cheque number','chq ref no','ref no cheque no'],
+  amount:['amount','amt','transaction amount','transaction amt','txn amount','txn amt','tran amount']
 };
+// One amount column needs a second column for its direction. "Type" often holds something else, so its values decide.
+const DIRECTION = ['dr cr','cr dr','drcr','crdr','debit credit','credit debit','d c','c d','dr cr indicator','debit credit indicator','debit or credit','type','transaction type','txn type','tran type','balance type'];
 const RULES = {
   'unbalanced-entry':'Debits and credits differ within one entry', 'both-sides':'One line has a debit and a credit', 'empty-line-amount':'A journal line has no amount',
   'invoice-total':'Taxable value plus tax is not the total', 'tax-amount':'The tax amount does not follow from the rate', 'duplicate-invoice':'The same party and invoice number appear twice', 'gstin':'A GSTIN has the wrong shape or check character',
   'running-balance':'The balance does not follow from the line before', 'not-a-number':'An amount cannot be read', 'spreadsheet-error':'A formula error was saved as text', 'mangled-id':'A spreadsheet turned a long number into scientific notation',
   'total-row':'A total row does not match the lines above it',
+  'no-direction':'The Dr/Cr column does not say which side an amount is on',
   'bad-date':'A date does not exist or cannot be read', 'outside-period':'A date is outside the period you set', 'column-count':'A row has more or fewer values than the header'
 };
 
@@ -52,8 +56,9 @@ function money(s) {
 function marked(s, key) {
   s = (s ?? '').trim(); const m = s.length <= LONG && /^(.*\d.*?)\s*(dr|cr)\.?$/i.exec(s); if (!m) return money(s);
   const v = money(m[1]), dr = /d/i.test(m[2]);
-  return key === 'balance' ? (dr && v ? -v : v) : (dr ? ['debit','withdrawal'] : ['credit','deposit']).includes(key) ? v : NaN;
+  return key === 'balance' || key === 'amount' ? (dr && v ? -v : v) : (dr ? ['debit','withdrawal'] : ['credit','deposit']).includes(key) ? v : NaN;
 }
+const side = s => /^(dr?|db|debit)\.?$/i.test(s ?? '') ? 'dr' : /^(cr?|credit)\.?$/i.test(s ?? '') ? 'cr' : null;
 const show = p => (p < 0 ? '-' : '') + (Math.abs(p) / 100).toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2});
 const M = {jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
 // Day first for 31/12/2026, as in India and the UK. Returns 2026-12-31 or null.
@@ -98,17 +103,38 @@ function gaps(chain) {
   return out;
 }
 
-function layout(cells) {
+// Best of both reading directions, because newest-first statements are normal.
+const best = c => { const down = gaps(c), up = down.length ? gaps([...c].reverse()) : down; return up.length < down.length ? up : down; };
+
+function layout(cells, below = []) {
   const head = cells.map(heading), col = {}; for (const k of Object.keys(HEADERS)) col[k] = head.findIndex(h => HEADERS[k].includes(h));
   const has = (...k) => k.every(x => col[x] >= 0);
   const kind = has('balance') && has('withdrawal', 'deposit') && !has('account') ? 'bank statement' : has('debit', 'credit') && (has('entry') || (has('account') && !has('balance'))) ? 'journal' : has('invoice', 'total') ? 'invoice list' : 'other';
-  return {kind, col, has};
+  const body = below.filter(r => r.cells.length === cells.length), sides = head.map((h, i) => i).filter(i => {
+    if (!DIRECTION.includes(head[i])) return false;
+    const said = body.map(r => r.cells[i]).filter(Boolean); return said.filter(side).length * 2 > said.length;
+  });
+  if (kind !== 'other') return {kind, col, has, balanceSide:kind === 'bank statement' ? sides.find(i => i > col.balance) ?? -1 : -1, direction:-1};
+  if (!has('amount') || has('invoice')) return {kind, col, has};
+  const direction = sides[0] ?? -1, balanceSide = has('balance') ? sides.find(i => i > col.balance && i !== direction) ?? -1 : -1;
+  const strict = direction >= 0 && !/type$/.test(head[direction]), value = r => marked(r.cells[col.amount], 'amount');
+  // Some files have a minus sign on one side as well as the words. Then the sign is enough: 1 when debits are negative, -1 when credits are.
+  const minus = s => { const on = body.filter(r => side(r.cells[direction]) === s && value(r)); return on.filter(r => value(r) < 0).length * 2 > on.length; };
+  const signed = direction < 0 ? 1 : minus('dr') - minus('cr');
+  const form = {kind, col, has, direction, balanceSide, strict, signed, single:true};
+  if (direction >= 0) return {...form, kind:has('balance') && !has('account') ? 'bank statement' : has('account') && !has('balance') && (has('entry') || (strict && !has('date'))) ? 'journal' : 'other'};
+  // An amount and a balance can also be a list of unpaid bills, so a signed column must mostly add up before it counts as a statement.
+  if (has('date', 'balance') && !has('account') && !has('party') && body.some(r => value(r) < 0)) {
+    const chain = body.map(r => ({move:value(r) || 0, balance:marked(r.cells[col.balance], 'balance')})).filter(r => Number.isFinite(r.balance ?? NaN));
+    if (chain.length > 2 && best(chain).length * 2 < chain.length) return {...form, kind:'bank statement'};
+  }
+  return {...form, kind:'other'};
 }
 // Bank exports often start with the account holder and address, so the header may be some lines down.
 function locate(text) {
   const start = String(text).slice(0, 50000);
-  for (const sep of [undefined, ',', ';', '\t']) { const at = readCsv(start, sep).rows.slice(0, 30).findIndex(r => layout(r.cells).kind !== 'other'); if (at >= 0) return {...readCsv(text, sep), at}; }
-  return {...readCsv(text), at:0};
+  for (const sep of [undefined, ',', ';', '\t']) { const sample = readCsv(start, sep).rows; for (let at = 0; at < Math.min(30, sample.length); at++) { const form = layout(sample[at].cells, sample.slice(at + 1)); if (form.kind !== 'other') return {...readCsv(text, sep), at, form}; } }
+  return {...readCsv(text), at:0, form:{kind:'other'}};
 }
 // Drops what a bank prints under the last transaction: notes and a summary with its own columns.
 function withoutFooter(body, {kind, col, has}, amounts, width, afterBlank, monthFirst) {
@@ -121,15 +147,15 @@ function withoutFooter(body, {kind, col, has}, amounts, width, afterBlank, month
 }
 
 function check(text, options = {}) {
-  const {rows, open, afterBlank, at:top} = locate(text), out = [], off = new Set(options.ignore || []);
+  const {rows, open, afterBlank, at:top, form} = locate(text), out = [], off = new Set(options.ignore || []);
   const add = (rule, line, message, level = 'error') => { if (!off.has(rule)) out.push({rule, line, message, level}); };
   if (!rows.length) return {kind:'empty', findings:[], rows:0};
-  const head = rows[top].cells, form = layout(head), {kind, col, has} = form;
+  const head = rows[top].cells, {kind, col, has, single, direction, balanceSide, strict, signed} = form;
   if (kind === 'other') return {kind, findings:[], rows:rows.length - 1};
-  const amounts = {'bank statement':['withdrawal','deposit','balance'], journal:['debit','credit'], 'invoice list':['taxable','tax','cgst','sgst','igst','total']}[kind].filter(k => has(k));
+  const amounts = single ? ['amount','balance'].filter(k => has(k)) : {'bank statement':['withdrawal','deposit','balance'], journal:['debit','credit'], 'invoice list':['taxable','tax','cgst','sgst','igst','total']}[kind].filter(k => has(k));
   const ids = ['invoice','ref','entry'].filter(k => has(k)), body = withoutFooter(rows.slice(top + 1), form, amounts, head.length, afterBlank, options.monthFirst), entries = new Map(), seen = new Map(), chain = [];
   const extras = kind === 'invoice list' ? ['cess','charges','tcs','rounding','discount'].filter(k => has(k)) : [], tolerance = kind === 'invoice list' ? options.roundOff ?? 100 : 0;
-  const numberless = head.map((_, i) => i).filter(i => !amounts.concat(extras, 'rate').some(k => col[k] === i)), sums = Object.fromEntries(amounts.filter(k => k !== 'balance').map(k => [k, {all:0, part:0, known:true}])), totals = [];
+  const numberless = head.map((_, i) => i).filter(i => !amounts.concat(extras, 'rate').some(k => col[k] === i) && i !== direction && i !== balanceSide), sums = Object.fromEntries(amounts.filter(k => k !== 'balance' && k !== 'amount').map(k => [k, {all:0, part:0, known:true}])), totals = [];
   const rates = has('rate') ? body.map(r => r.cells[col.rate] ?? '').filter(x => /^\d/.test(x)) : [], fraction = rates.length > 0 && rates.every(x => !x.includes('%') && Number(x) <= 1);
   const checks = []; let last = null, lastDate = '';
   for (const r of body) {
@@ -143,6 +169,12 @@ function check(text, options = {}) {
       continue;
     }
     for (const k of amounts) { a[k] = marked(at(k), k); if (Number.isNaN(a[k])) { readable = false; if (!/^#/.test(at(k))) add('not-a-number', r.line, `"${at(k).slice(0, 40)}" in ${head[col[k]]} is not an amount.`); } if (sums[k]) { if (readable) { sums[k].all += a[k] || 0; sums[k].part += a[k] || 0; } else sums[k].known = false; } }
+    let move = single ? a.amount * (signed || 1) : null, lost = false;
+    if (single && !signed && a.amount) {
+      const s = side(c[direction]); if (s) move = s === 'dr' ? -a.amount : a.amount; else lost = true;
+      if (lost && strict) add('no-direction', r.line, c[direction] ? `"${c[direction].slice(0, 40)}" in ${head[direction]} is not debit or credit.` : `${head[direction]} is empty, so this amount has no side.`);
+    }
+    if (single && kind === 'journal' && readable) { a.debit = move < 0 ? -move : 0; a.credit = move > 0 ? move : 0; }
     for (const k of ids) if (/^\d(\.\d+)?E\+?\d{2,}$/i.test(at(k))) add('mangled-id', r.line, `${at(k)} was a long number before a spreadsheet shortened it. The original digits are lost, so export it again as text.`);
     if (has('date')) {
       const d = isoDate(at('date'), options.monthFirst);
@@ -153,7 +185,7 @@ function check(text, options = {}) {
       // Many exports print the voucher number and date on the first line of an entry only.
       const sameDay = !at('date') || at('date') === lastDate, id = col.entry >= 0 ? at('entry') || (sameDay && last) || '(blank)' : '(whole file)'; last = id; lastDate = at('date') || lastDate;
       if (!entries.has(id)) entries.set(id, {dr:0, cr:0, line:r.line, last:r.line, ok:true, n:0}); const e = entries.get(id);
-      e.last = r.line; e.n++; if (!readable) { e.ok = false; continue; }
+      e.last = r.line; e.n++; if (!readable || lost) { e.ok = false; continue; }
       if (a.debit && a.credit) add('both-sides', r.line, 'This line has both a debit and a credit. Use one line for each.');
       if (!a.debit && !a.credit) add('empty-line-amount', r.line, 'This line has no debit and no credit.', 'warning');
       e.dr += a.debit || 0; e.cr += a.credit || 0;
@@ -180,14 +212,15 @@ function check(text, options = {}) {
       if (at('gstin')) { const p = gstinProblem(at('gstin')); if (p) add('gstin', r.line, `GSTIN ${at('gstin').slice(0, 20)} ${p}.`); }
     }
     if (kind === 'bank statement') {
-      chain.push(readable && a.balance != null ? {line:r.line, move:(a.deposit || 0) - (a.withdrawal || 0), balance:a.balance} : null);
+      const held = balanceSide >= 0 && a.balance ? side(c[balanceSide]) : null;
+      chain.push(readable && !lost && a.balance != null ? {line:r.line, move:single ? move || 0 : (a.deposit || 0) - (a.withdrawal || 0), balance:a.balance, held:held === 'dr' ? -Math.abs(a.balance) : a.balance} : null);
     }
   }
-  // Newest-first statements are normal, so read the rows both ways and keep the direction that fits better.
-  const best = c => { const down = gaps(c), up = down.length ? gaps([...c].reverse()) : down; return up.length < down.length ? up : down; };
-  let broken = best(chain);
+  // A Dr/Cr column after the balance usually belongs to it. Keep that reading only when the file adds up at least as well.
+  let broken = best(chain), lines = chain;
+  if (balanceSide >= 0) { const marks = chain.map(r => r && {...r, balance:r.held}), b = best(marks); if (b.length <= broken.length) { broken = b; lines = marks; } }
   // In your own ledger of a bank account a debit adds to the balance. On the bank's statement it takes away.
-  if (broken.length > 2 && has('debit', 'credit')) { const own = best(chain.map(r => r && {...r, move:-r.move})); if (own.length <= broken.length - 2) broken = own; }
+  if (broken.length > 2 && (single ? direction >= 0 : has('debit', 'credit'))) { const own = best(lines.map(r => r && {...r, move:-r.move})); if (own.length <= broken.length - 2) broken = own; }
   for (const g of broken) add('running-balance', g.line, `The balance should be ${show(g.want)} but the file says ${show(g.got)}, a gap of ${show(g.got - g.want)}. A line may be missing or changed.`);
   let repeated = false;
   for (const {row, group} of checks) {
